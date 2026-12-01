@@ -15,6 +15,8 @@
 //!   it in the layer, not in this repository).
 //! - [`ipmb`] is the D-Bus client for
 //!   `xyz.openbmc_project.Ipmi.Channel.Ipmb.sendRequest`.
+//! - [`thresholds`] holds the warning/critical limits and the alarm state
+//!   machine, which is pure and tested without hardware.
 //! - [`sensors`] publishes standard temperature sensors.
 //! - [`poller`] joins them: one request per second, unavailable rather than
 //!   zero on every failure mode.
@@ -25,6 +27,7 @@ pub mod me;
 pub mod nm;
 pub mod poller;
 pub mod sensors;
+pub mod thresholds;
 
 /// Well-known name this daemon requests on the system bus.
 pub const SERVICE_NAME: &str = "xyz.openbmc_project.OemDaemon";

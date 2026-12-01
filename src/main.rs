@@ -65,7 +65,13 @@ async fn run(config_path: PathBuf) -> Result<()> {
         config.chassis_path
     );
     for spec in &config.sensors {
-        eprintln!("oem-daemon: publishing {}", describe(spec));
+        eprintln!(
+            "oem-daemon: publishing {} (warn {} C, crit {} C, hysteresis {} C)",
+            describe(spec),
+            spec.limits.warning_high,
+            spec.limits.critical_high,
+            spec.limits.hysteresis
+        );
     }
 
     let connection = zbus::connection::Builder::system()?

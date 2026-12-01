@@ -10,14 +10,25 @@
 //! {
 //!   "pollIntervalMs": 1000,
 //!   "chassisPath": "/xyz/openbmc_project/inventory/system/board/custom_board",
-//!   "cpus":  [{ "index": 0, "name": "CPU0_Temp" }],
-//!   "dimms": [{ "cpu": 0, "channel": 3, "dimm": 0, "name": "DIMM_C3D0_Temp" }]
+//!   "cpus":  [{ "index": 0, "name": "CPU0_Temp",
+//!               "thresholds": { "warningHigh": 88, "criticalHigh": 93,
+//!                               "hysteresis": 1 } }],
+//!   "dimms": [{ "cpu": 0, "channel": 3, "dimm": 0, "name": "DIMM_C3D0_Temp",
+//!               "thresholds": { "warningHigh": 80, "criticalHigh": 85,
+//!                               "hysteresis": 1 } }]
 //! }
 //! ```
 //!
 //! The plan is deliberately explicit: only the DIMM slots listed here are
 //! requested, because asking the ME for unpopulated slots is what makes a
 //! `4Bh` expensive, and only listed sensors are published.
+//!
+//! `thresholds` is required, not optional. Roadmap 4.4 asks for every
+//! published sensor to be judgeable; an optional block would let a sensor ship
+//! with no limits at all by simple omission, which is the state this ticket
+//! fixes. `warningHigh`, `criticalHigh` and `hysteresis` are absolute degrees
+//! Celsius, and the daemon checks them against the part it finds (see
+//! [`crate::poller`]).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -26,16 +37,20 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::nm::DimmAddress;
+use crate::thresholds::Limits;
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_CHASSIS_PATH: &str = "/xyz/openbmc_project/inventory/system/board/custom_board";
 const MIN_POLL_INTERVAL_MS: u64 = 100;
 
 /// One temperature sensor to publish.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SensorSpec {
     pub name: String,
     pub kind: SensorKind,
+    /// Warning and critical limits. Every published sensor carries them: a
+    /// sensor a client can read but not judge is the gap roadmap 4.4 closes.
+    pub limits: Limits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +60,7 @@ pub enum SensorKind {
 }
 
 /// Loaded and validated configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub poll_interval_ms: u64,
     pub chassis_path: String,
@@ -98,6 +113,7 @@ struct RawConfig {
 struct CpuConfig {
     index: u8,
     name: String,
+    thresholds: Limits,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +123,7 @@ struct DimmConfig {
     channel: u8,
     dimm: u8,
     name: String,
+    thresholds: Limits,
 }
 
 fn default_poll_interval_ms() -> u64 {
@@ -148,9 +165,13 @@ impl RawConfig {
             if !names.insert(cpu.name.clone()) {
                 bail!("sensor name {} is used twice", cpu.name);
             }
+            cpu.thresholds
+                .validate()
+                .map_err(|reason| anyhow::anyhow!("CPU {} thresholds: {reason}", cpu.index))?;
             sensors.push(SensorSpec {
                 name: cpu.name,
                 kind: SensorKind::Cpu { index: cpu.index },
+                limits: cpu.thresholds,
             });
         }
 
@@ -180,9 +201,18 @@ impl RawConfig {
             if !names.insert(dimm.name.clone()) {
                 bail!("sensor name {} is used twice", dimm.name);
             }
+            dimm.thresholds.validate().map_err(|reason| {
+                anyhow::anyhow!(
+                    "DIMM cpu={} channel={} dimm={} thresholds: {reason}",
+                    dimm.cpu,
+                    dimm.channel,
+                    dimm.dimm
+                )
+            })?;
             sensors.push(SensorSpec {
                 name: dimm.name,
                 kind: SensorKind::Dimm { address },
+                limits: dimm.thresholds,
             });
         }
 
@@ -210,13 +240,24 @@ fn check_sensor_name(name: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    const MINIMAL: &str = r#"{
-        "cpus": [{ "index": 0, "name": "CPU0_Temp" }]
-    }"#;
+    const LIMITS: &str =
+        r#""thresholds": { "warningHigh": 88, "criticalHigh": 93, "hysteresis": 1 }"#;
+
+    fn cpu(index: u8, name: &str) -> String {
+        format!(r#"{{ "index": {index}, "name": "{name}", {LIMITS} }}"#)
+    }
+
+    fn config(cpus: &str, dimms: &str) -> String {
+        format!(r#"{{ "cpus": [{cpus}], "dimms": [{dimms}] }}"#)
+    }
+
+    fn minimal() -> String {
+        config(&cpu(0, "CPU0_Temp"), "")
+    }
 
     #[test]
     fn defaults_apply_to_the_optional_fields() {
-        let config = Config::from_json(MINIMAL).unwrap();
+        let config = Config::from_json(&minimal()).unwrap();
         assert_eq!(config.poll_interval_ms, 1000);
         assert_eq!(config.chassis_path, DEFAULT_CHASSIS_PATH);
         assert_eq!(config.sensors.len(), 1);
@@ -226,14 +267,11 @@ mod tests {
 
     #[test]
     fn the_bench_configuration_parses() {
-        let config = Config::from_json(
-            r#"{
-                "pollIntervalMs": 1000,
-                "chassisPath": "/xyz/openbmc_project/inventory/system/board/custom_board",
-                "cpus": [{ "index": 0, "name": "CPU0_Temp" }],
-                "dimms": [{ "cpu": 0, "channel": 3, "dimm": 0, "name": "DIMM_C3D0_Temp" }]
-            }"#,
-        )
+        let config = Config::from_json(&config(
+            &cpu(0, "CPU0_Temp"),
+            r#"{ "cpu": 0, "channel": 3, "dimm": 0, "name": "DIMM_C3D0_Temp",
+                 "thresholds": { "warningHigh": 80, "criticalHigh": 85, "hysteresis": 1 } }"#,
+        ))
         .unwrap();
         assert_eq!(config.sensors.len(), 2);
         assert_eq!(
@@ -246,9 +284,53 @@ mod tests {
                 }
             }
         );
+        assert_eq!(
+            config.sensors[1].limits,
+            Limits {
+                warning_high: 80.0,
+                critical_high: 85.0,
+                hysteresis: 1.0
+            }
+        );
         let request = config.temp_request().unwrap();
         assert_eq!(request.cpus, vec![0]);
         assert_eq!(request.dimms.len(), 1);
+    }
+
+    #[test]
+    fn a_sensor_without_thresholds_is_rejected() {
+        let err =
+            Config::from_json(r#"{ "cpus": [{ "index": 0, "name": "CPU0_Temp" }] }"#).unwrap_err();
+        assert!(format!("{err:#}").contains("thresholds"), "{err:#}");
+    }
+
+    #[test]
+    fn unknown_threshold_keys_are_rejected() {
+        // A typo must not silently become a default limit.
+        let err = Config::from_json(&config(
+            r#"{ "index": 0, "name": "CPU0_Temp",
+                 "thresholds": { "warningHigh": 88, "criticalHigh": 93, "hysterisis": 1 } }"#,
+            "",
+        ))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
+    }
+
+    #[test]
+    fn nonsensical_thresholds_are_rejected() {
+        for limits in [
+            r#"{ "warningHigh": 93, "criticalHigh": 88, "hysteresis": 1 }"#,
+            r#"{ "warningHigh": 90, "criticalHigh": 90, "hysteresis": 1 }"#,
+            r#"{ "warningHigh": 88, "criticalHigh": 93, "hysteresis": 0 }"#,
+            r#"{ "warningHigh": 88, "criticalHigh": 93, "hysteresis": -1 }"#,
+        ] {
+            let json =
+                format!(r#"{{ "cpus": [{{ "index": 0, "name": "T", "thresholds": {limits} }}] }}"#);
+            assert!(
+                Config::from_json(&json).is_err(),
+                "thresholds {limits} should be rejected"
+            );
+        }
     }
 
     #[test]
@@ -259,35 +341,32 @@ mod tests {
 
     #[test]
     fn poll_interval_has_a_floor() {
-        let err = Config::from_json(
-            r#"{ "pollIntervalMs": 10, "cpus": [{ "index": 0, "name": "CPU0_Temp" }] }"#,
-        )
+        let err = Config::from_json(&format!(
+            r#"{{ "pollIntervalMs": 10, "cpus": [{}] }}"#,
+            cpu(0, "CPU0_Temp")
+        ))
         .unwrap_err();
         assert!(format!("{err:#}").contains("at least 100"), "{err:#}");
     }
 
     #[test]
     fn duplicate_and_invalid_names_are_rejected() {
-        assert!(Config::from_json(
-            r#"{ "cpus": [
-                { "index": 0, "name": "T" },
-                { "index": 1, "name": "T" }
-            ] }"#
-        )
-        .is_err());
-        assert!(Config::from_json(r#"{ "cpus": [{ "index": 0, "name": "CPU-0" }] }"#).is_err());
-        assert!(Config::from_json(r#"{ "cpus": [{ "index": 4, "name": "CPU4" }] }"#).is_err());
+        assert!(
+            Config::from_json(&config(&format!("{}, {}", cpu(0, "T"), cpu(1, "T")), "")).is_err()
+        );
+        assert!(Config::from_json(&config(&cpu(0, "CPU-0"), "")).is_err());
+        assert!(Config::from_json(&config(&cpu(4, "CPU4"), "")).is_err());
     }
 
     #[test]
     fn the_same_dimm_cannot_appear_twice() {
-        let err = Config::from_json(
-            r#"{ "cpus": [{ "index": 0, "name": "CPU0_Temp" }],
-                 "dimms": [
-                    { "cpu": 0, "channel": 3, "dimm": 0, "name": "A" },
-                    { "cpu": 0, "channel": 3, "dimm": 0, "name": "B" }
-                 ] }"#,
-        )
+        let dimm = |name: &str| {
+            format!(r#"{{ "cpu": 0, "channel": 3, "dimm": 0, "name": "{name}", {LIMITS} }}"#)
+        };
+        let err = Config::from_json(&config(
+            &cpu(0, "CPU0_Temp"),
+            &format!("{}, {}", dimm("A"), dimm("B")),
+        ))
         .unwrap_err();
         assert!(format!("{err:#}").contains("configured twice"), "{err:#}");
     }

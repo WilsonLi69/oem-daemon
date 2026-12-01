@@ -1,16 +1,20 @@
 //! Standard D-Bus temperature sensors.
 //!
-//! Each sensor is three interfaces on one object:
+//! Each sensor is five interfaces on one object:
 //!
 //! | Interface | Property | Purpose |
 //! | :--- | :--- | :--- |
 //! | `xyz.openbmc_project.Sensor.Value` | `Value`, `Unit` | the reading |
+//! | `xyz.openbmc_project.Sensor.Threshold.Warning` | `WarningHigh`, `WarningAlarmHigh` | the warning limit and its alarm |
+//! | `xyz.openbmc_project.Sensor.Threshold.Critical` | `CriticalHigh`, `CriticalAlarmHigh` | the critical limit and its alarm |
 //! | `xyz.openbmc_project.State.Decorator.Availability` | `Available` | `false` while there is no trustworthy reading |
 //! | `xyz.openbmc_project.Association.Definitions` | `Associations` | `chassis`/`all_sensors`, so Redfish lists it |
 //!
 //! That is the same shape `psu-nm-proxy` publishes for its temperature
 //! sensors, which is what Redfish, the web UI and `dbus-sensors` consumers
-//! already expect.
+//! already expect. The two threshold interfaces are the shape `dbus-sensors`
+//! publishes for the board's own sensors, including the unusable low-side
+//! properties as NaN - see [`crate::thresholds`].
 //!
 //! ## Why this file implements `org.freedesktop.DBus.Properties`
 //!
@@ -37,9 +41,12 @@ use zbus::zvariant::{OwnedValue, Value};
 use zbus::Connection;
 
 use crate::config::{Config, SensorKind};
+use crate::thresholds::{Alarms, Limits};
 use crate::SENSOR_ROOT;
 
 pub const VALUE_INTERFACE: &str = "xyz.openbmc_project.Sensor.Value";
+pub const WARNING_INTERFACE: &str = "xyz.openbmc_project.Sensor.Threshold.Warning";
+pub const CRITICAL_INTERFACE: &str = "xyz.openbmc_project.Sensor.Threshold.Critical";
 pub const AVAILABILITY_INTERFACE: &str = "xyz.openbmc_project.State.Decorator.Availability";
 pub const ASSOCIATION_INTERFACE: &str = "xyz.openbmc_project.Association.Definitions";
 pub const TEMPERATURE_UNIT: &str = "xyz.openbmc_project.Sensor.Value.Unit.DegreesC";
@@ -89,6 +96,69 @@ impl Associations {
     #[zbus(property)]
     fn associations(&self) -> Vec<(String, String, String)> {
         self.associations.clone()
+    }
+}
+
+/// `xyz.openbmc_project.Sensor.Threshold.Warning`.
+///
+/// `WarningLow` and `WarningAlarmLow` exist because the interface is fixed;
+/// they are NaN and `false`, the same values `dbus-sensors` publishes for a
+/// sensor with only an upper limit, and bmcweb drops NaN thresholds from the
+/// Redfish rendering.
+struct WarningLimit {
+    high: f64,
+    alarm_high: bool,
+}
+
+#[zbus::interface(name = "xyz.openbmc_project.Sensor.Threshold.Warning")]
+impl WarningLimit {
+    #[zbus(property)]
+    fn warning_high(&self) -> f64 {
+        self.high
+    }
+
+    #[zbus(property)]
+    fn warning_low(&self) -> f64 {
+        f64::NAN
+    }
+
+    #[zbus(property)]
+    fn warning_alarm_high(&self) -> bool {
+        self.alarm_high
+    }
+
+    #[zbus(property)]
+    fn warning_alarm_low(&self) -> bool {
+        false
+    }
+}
+
+/// `xyz.openbmc_project.Sensor.Threshold.Critical`.
+struct CriticalLimit {
+    high: f64,
+    alarm_high: bool,
+}
+
+#[zbus::interface(name = "xyz.openbmc_project.Sensor.Threshold.Critical")]
+impl CriticalLimit {
+    #[zbus(property)]
+    fn critical_high(&self) -> f64 {
+        self.high
+    }
+
+    #[zbus(property)]
+    fn critical_low(&self) -> f64 {
+        f64::NAN
+    }
+
+    #[zbus(property)]
+    fn critical_alarm_high(&self) -> bool {
+        self.alarm_high
+    }
+
+    #[zbus(property)]
+    fn critical_alarm_low(&self) -> bool {
+        false
     }
 }
 
@@ -166,6 +236,34 @@ impl SensorProperties {
             properties.insert("Available".to_owned(), owned(iface.get().await.available)?);
         }
 
+        if wants(WARNING_INTERFACE) {
+            let iface = self
+                .connection
+                .object_server()
+                .interface::<_, WarningLimit>(self.path.as_str())
+                .await
+                .map_err(failed)?;
+            let warning = iface.get().await;
+            properties.insert("WarningHigh".to_owned(), owned(warning.high)?);
+            properties.insert("WarningLow".to_owned(), owned(f64::NAN)?);
+            properties.insert("WarningAlarmHigh".to_owned(), owned(warning.alarm_high)?);
+            properties.insert("WarningAlarmLow".to_owned(), owned(false)?);
+        }
+
+        if wants(CRITICAL_INTERFACE) {
+            let iface = self
+                .connection
+                .object_server()
+                .interface::<_, CriticalLimit>(self.path.as_str())
+                .await
+                .map_err(failed)?;
+            let critical = iface.get().await;
+            properties.insert("CriticalHigh".to_owned(), owned(critical.high)?);
+            properties.insert("CriticalLow".to_owned(), owned(f64::NAN)?);
+            properties.insert("CriticalAlarmHigh".to_owned(), owned(critical.alarm_high)?);
+            properties.insert("CriticalAlarmLow".to_owned(), owned(false)?);
+        }
+
         if wants(ASSOCIATION_INTERFACE) {
             let iface = self
                 .connection
@@ -213,6 +311,10 @@ where
 struct Published {
     value: InterfaceRef<SensorValue>,
     availability: InterfaceRef<Availability>,
+    warning: InterfaceRef<WarningLimit>,
+    critical: InterfaceRef<CriticalLimit>,
+    limits: Limits,
+    name: String,
 }
 
 /// Publishes every sensor in the plan and keeps its two mutable properties.
@@ -259,6 +361,26 @@ impl Publisher {
                 )
                 .await
                 .with_context(|| format!("cannot publish {path}"))?;
+            conn.object_server()
+                .at(
+                    path.as_str(),
+                    WarningLimit {
+                        high: spec.limits.warning_high,
+                        alarm_high: false,
+                    },
+                )
+                .await
+                .with_context(|| format!("cannot publish {path} Warning"))?;
+            conn.object_server()
+                .at(
+                    path.as_str(),
+                    CriticalLimit {
+                        high: spec.limits.critical_high,
+                        alarm_high: false,
+                    },
+                )
+                .await
+                .with_context(|| format!("cannot publish {path} Critical"))?;
 
             // Replace zbus' `Properties` (see the module documentation). The
             // standard interface is pre-registered for every object, so it has
@@ -288,10 +410,24 @@ impl Publisher {
                 .interface::<_, Availability>(path.as_str())
                 .await
                 .with_context(|| format!("cannot look up {path}"))?;
+            let warning = conn
+                .object_server()
+                .interface::<_, WarningLimit>(path.as_str())
+                .await
+                .with_context(|| format!("cannot look up {path}"))?;
+            let critical = conn
+                .object_server()
+                .interface::<_, CriticalLimit>(path.as_str())
+                .await
+                .with_context(|| format!("cannot look up {path}"))?;
 
             sensors.push(Published {
                 value,
                 availability,
+                warning,
+                critical,
+                limits: spec.limits,
+                name: spec.name.clone(),
             });
         }
 
@@ -338,8 +474,64 @@ impl Publisher {
                 .await
                 .context("cannot emit Available change")?;
         }
+        drop(iface);
+
+        // Thresholds. The previous state is the D-Bus properties themselves,
+        // so there is no second copy to keep in step.
+        let previous = Alarms {
+            warning: sensor.warning.get().await.alarm_high,
+            critical: sensor.critical.get().await.alarm_high,
+        };
+        let next = previous.step(reading, &sensor.limits);
+        if next.warning != previous.warning {
+            let mut iface = sensor.warning.get_mut().await;
+            iface.alarm_high = next.warning;
+            iface
+                .warning_alarm_high_changed(sensor.warning.signal_emitter())
+                .await
+                .context("cannot emit WarningAlarmHigh change")?;
+            log_transition(
+                &sensor.name,
+                "warning",
+                next.warning,
+                reading,
+                sensor.limits.warning_high,
+            );
+        }
+        if next.critical != previous.critical {
+            let mut iface = sensor.critical.get_mut().await;
+            iface.alarm_high = next.critical;
+            iface
+                .critical_alarm_high_changed(sensor.critical.signal_emitter())
+                .await
+                .context("cannot emit CriticalAlarmHigh change")?;
+            log_transition(
+                &sensor.name,
+                "critical",
+                next.critical,
+                reading,
+                sensor.limits.critical_high,
+            );
+        }
 
         Ok(())
+    }
+}
+
+/// One line per alarm transition, so the journal records when and why a limit
+/// fired. A steady sensor logs nothing.
+fn log_transition(name: &str, level: &str, asserted: bool, reading: Option<f64>, limit: f64) {
+    match (asserted, reading) {
+        (true, Some(value)) => {
+            eprintln!("oem-daemon: {name} = {value} C crossed the {level} limit {limit} C")
+        }
+        (false, Some(value)) => {
+            eprintln!("oem-daemon: {name} = {value} C cleared the {level} limit {limit} C")
+        }
+        (false, None) => eprintln!("oem-daemon: {name} has no reading, clearing the {level} limit"),
+        (true, None) => {
+            eprintln!("oem-daemon: {name} asserts the {level} limit {limit} C with no reading")
+        }
     }
 }
 

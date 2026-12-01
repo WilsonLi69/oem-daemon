@@ -8,7 +8,7 @@ sensors.
 | :--- | :--- |
 | D-Bus name | `xyz.openbmc_project.OemDaemon` |
 | Sensor objects | `/xyz/openbmc_project/sensors/temperature/<Name>` |
-| Interfaces | `xyz.openbmc_project.Sensor.Value`, `...State.Decorator.Availability`, `...Association.Definitions` |
+| Interfaces | `xyz.openbmc_project.Sensor.Value`, `...Sensor.Threshold.Warning`, `...Sensor.Threshold.Critical`, `...State.Decorator.Availability`, `...Association.Definitions` |
 | Transport | `org.openbmc.Ipmb.sendRequest`, channel 1, NetFn `0x2e` |
 | ME commands | `DEh` (capability gate), `4Bh` (temperatures), `46h` (Tjmax) |
 
@@ -64,6 +64,46 @@ reading. Nothing is ever published as zero to stand in for "unknown":
 | ME absent, bridge timeout, D-Bus error | transport failure | NaN, `Available=false` |
 | `Tjmax` not read yet | — | NaN, `Available=false` |
 
+### Thresholds
+
+Both sensors carry `xyz.openbmc_project.Sensor.Threshold.Warning` and
+`...Threshold.Critical`, the same shape `dbus-sensors` publishes for the
+board's ADC and LM95241 sensors, so bmcweb renders `Status.Health` and the
+Redfish `Thresholds` block without a special case:
+
+```sh
+busctl get-property xyz.openbmc_project.OemDaemon \
+    /xyz/openbmc_project/sensors/temperature/CPU0_Temp \
+    xyz.openbmc_project.Sensor.Threshold.Critical CriticalHigh   # 93
+busctl get-property xyz.openbmc_project.OemDaemon \
+    /xyz/openbmc_project/sensors/temperature/CPU0_Temp \
+    xyz.openbmc_project.Sensor.Threshold.Critical CriticalAlarmHigh
+```
+
+Only the high side is used: a cold CPU is not a fault. `WarningLow` and
+`CriticalLow` are NaN, exactly as `dbus-sensors` publishes them for a sensor
+with an upper limit only, and bmcweb leaves NaN thresholds out of Redfish.
+
+The rules, which are the same as the board sensors' so that one policy covers
+the whole platform:
+
+- **the assert is immediate.** One sample at or above the limit asserts the
+  alarm; there is no confirmation delay, because suppressing the first true
+  excursion is worse than one extra record (ADR-0004 records the same rule for
+  PSU faults).
+- **the release is not.** The reading has to come back past the limit by
+  `hysteresis` before the alarm clears, which is what stops a reading that
+  hovers at the limit from toggling the alarm on every sample.
+- **no reading means no alarm.** Both alarms are `false` while the sensor is
+  unavailable, so a host power-off cannot look like a cold CPU.
+
+A transition is logged, a steady reading is not:
+
+```text
+oem-daemon: CPU0_Temp = 88.5 C crossed the warning limit 88 C
+oem-daemon: CPU0_Temp = 87.4 C cleared the warning limit 88 C
+```
+
 ### A note on `org.freedesktop.DBus.Properties`
 
 Each sensor object replaces zbus' built-in `Properties` interface with a small
@@ -84,8 +124,14 @@ The plan is installed by the layer at `/etc/oem-daemon/config.json`
 {
   "pollIntervalMs": 1000,
   "chassisPath": "/xyz/openbmc_project/inventory/system/board/custom_board",
-  "cpus": [{ "index": 0, "name": "CPU0_Temp" }],
-  "dimms": [{ "cpu": 0, "channel": 3, "dimm": 0, "name": "DIMM_C3D0_Temp" }]
+  "cpus": [
+    { "index": 0, "name": "CPU0_Temp",
+      "thresholds": { "warningHigh": 88, "criticalHigh": 93, "hysteresis": 1 } }
+  ],
+  "dimms": [
+    { "cpu": 0, "channel": 3, "dimm": 0, "name": "DIMM_C3D0_Temp",
+      "thresholds": { "warningHigh": 80, "criticalHigh": 85, "hysteresis": 1 } }
+  ]
 }
 ```
 
@@ -99,6 +145,12 @@ The plan is installed by the layer at `/etc/oem-daemon/config.json`
 - Names become the last element of the object path, so they must be ASCII
   letters, digits or `_`. Unknown keys and out-of-range values are startup
   errors, not silently ignored.
+- `thresholds` is required. `warningHigh` must be below `criticalHigh`,
+  `hysteresis` must be positive, and all three are finite degrees Celsius.
+- The CPU limits are absolute, while `Tjmax` and the TCC offset belong to the
+  fitted part. When `46h` reports a part whose throttling target is at or above
+  `warningHigh`, or whose `Tjmax` is below `criticalHigh`, the daemon logs the
+  disagreement instead of enforcing a limit that cannot mean what it says.
 
 Run with `--config <path>` to use another file; `--help` prints usage.
 

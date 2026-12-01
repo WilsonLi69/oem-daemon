@@ -220,6 +220,9 @@ impl Poller {
                         cpu_limits.tcc_offset_c,
                         cpu_limits.throttle_target_c()
                     );
+                    if let Some(problem) = self.limits_disagree_with_part(*cpu, &cpu_limits) {
+                        eprintln!("oem-daemon: CPU{cpu} thresholds: {problem}");
+                    }
                     limits.insert(*cpu, cpu_limits);
                 }
                 Err(err) => {
@@ -227,6 +230,20 @@ impl Poller {
                 }
             }
         }
+    }
+
+    /// Compares the configured limits with the part the ME just described.
+    ///
+    /// The limits are absolute degrees Celsius in the layer, while `Tjmax` and
+    /// the TCC offset belong to the fitted part and can differ between SKUs.
+    /// A limit that cannot fire, or one that fires during normal full-load
+    /// operation, is a configuration mistake worth a journal line.
+    fn limits_disagree_with_part(&self, cpu: u8, part: &CpuLimits) -> Option<String> {
+        let spec = self
+            .sensors
+            .iter()
+            .find(|spec| spec.kind == SensorKind::Cpu { index: cpu })?;
+        check_limits(spec, part)
     }
 
     async fn publish_unavailable(&self) -> Result<()> {
@@ -237,15 +254,56 @@ impl Poller {
     }
 }
 
+/// Compares a CPU sensor's limits with the part's own constants.
+///
+/// Pure so it can be tested without a socket: `Tjmax` 93 C and a TCC offset of
+/// 10 C describe the bench part, and a limit outside what that part can reach
+/// is not a policy the daemon should enforce silently.
+fn check_limits(spec: &SensorSpec, part: &CpuLimits) -> Option<String> {
+    let mut problems = Vec::new();
+    if spec.limits.critical_high > f64::from(part.tjmax_c) {
+        problems.push(format!(
+            "criticalHigh {} C is above Tjmax {} C",
+            spec.limits.critical_high, part.tjmax_c
+        ));
+    }
+    if spec.limits.warning_high <= f64::from(part.throttle_target_c()) {
+        problems.push(format!(
+            "warningHigh {} C is at or below the {} C throttling target",
+            spec.limits.warning_high,
+            part.throttle_target_c()
+        ));
+    }
+    if problems.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{} ({} C, TCC offset {} C): {}",
+            spec.name,
+            part.tjmax_c,
+            part.tcc_offset_c,
+            problems.join("; ")
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::nm::{DimmAddress, TempRequest};
+    use crate::thresholds::Limits;
+
+    const LIMITS: Limits = Limits {
+        warning_high: 88.0,
+        critical_high: 93.0,
+        hysteresis: 1.0,
+    };
 
     fn cpu_name(index: u8) -> SensorSpec {
         SensorSpec {
             name: format!("CPU{index}_Temp"),
             kind: SensorKind::Cpu { index },
+            limits: LIMITS,
         }
     }
 
@@ -259,6 +317,7 @@ mod tests {
                     dimm,
                 },
             },
+            limits: LIMITS,
         }
     }
 
@@ -330,6 +389,73 @@ mod tests {
             apply(&sensors, Some(&reading), &limits),
             vec![Some(43.0), None, Some(30.0), None]
         );
+    }
+
+    /// The bench part: Tjmax 93 C, TCC offset 10 C, so it throttles at 83 C.
+    fn bench_part() -> CpuLimits {
+        CpuLimits {
+            tjmax_c: 93,
+            tcc_offset_c: 10,
+        }
+    }
+
+    #[test]
+    fn the_bench_limits_agree_with_the_bench_part() {
+        // 88 C is five degrees past the throttling target and five below
+        // Tjmax: a warning that means "regulation is losing", a critical that
+        // means "the part is at its junction limit".
+        assert_eq!(check_limits(&cpu_name(0), &bench_part()), None);
+    }
+
+    #[test]
+    fn a_limit_that_cannot_fire_is_reported() {
+        let mut spec = cpu_name(0);
+        spec.limits = Limits {
+            critical_high: 100.0,
+            ..LIMITS
+        };
+        let problem =
+            check_limits(&spec, &bench_part()).expect("a critical above Tjmax is a mistake");
+        assert!(problem.contains("above Tjmax 93"), "{problem}");
+    }
+
+    #[test]
+    fn a_limit_inside_normal_throttling_is_reported() {
+        let mut spec = cpu_name(0);
+        spec.limits = Limits {
+            warning_high: 83.0,
+            critical_high: 93.0,
+            ..LIMITS
+        };
+        let problem = check_limits(&spec, &bench_part())
+            .expect("warning at the throttling target is a mistake");
+        assert!(problem.contains("throttling target"), "{problem}");
+    }
+
+    #[test]
+    fn a_different_part_gets_a_different_verdict() {
+        // A part with a higher Tjmax and a wider offset throttles at 80 C, so
+        // the same 88/93 limits are still safe for it.
+        let bigger_part = CpuLimits {
+            tjmax_c: 100,
+            tcc_offset_c: 20,
+        };
+        assert_eq!(check_limits(&cpu_name(0), &bigger_part), None);
+
+        // A part that throttles late reaches the warning band during normal
+        // full-load operation.
+        let late_throttling_part = CpuLimits {
+            tjmax_c: 100,
+            tcc_offset_c: 8,
+        };
+        assert!(check_limits(&cpu_name(0), &late_throttling_part).is_some());
+
+        // A part with a lower junction limit can never reach 93 C.
+        let small_part = CpuLimits {
+            tjmax_c: 85,
+            tcc_offset_c: 10,
+        };
+        assert!(check_limits(&cpu_name(0), &small_part).is_some());
     }
 
     #[test]
