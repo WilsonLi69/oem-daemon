@@ -95,6 +95,7 @@ impl Poller {
         let mut gated = false;
         let mut gate_failures = 0u32;
         let mut poll_failures = 0u32;
+        let mut busy_failures = 0u32;
         let mut host_ready = false;
         let mut limits: HashMap<u8, CpuLimits> = HashMap::new();
 
@@ -136,8 +137,14 @@ impl Poller {
             match self.node_manager.temperatures(&self.request).await {
                 Ok(reading) => {
                     if poll_failures > 0 {
-                        eprintln!("oem-daemon: ME answered again after {poll_failures} failures");
                         poll_failures = 0;
+                    }
+                    if busy_failures > 0 {
+                        eprintln!(
+                            "oem-daemon: the ME is answering 4Bh again after {busy_failures} \
+                             busy reply/replies"
+                        );
+                        busy_failures = 0;
                     }
                     if !host_ready {
                         host_ready = true;
@@ -163,20 +170,33 @@ impl Poller {
                     self.publish_unavailable().await?;
                 }
                 Err(err) => {
-                    poll_failures += 1;
-                    if poll_failures == 1 || poll_failures % LOG_EVERY == 0 {
-                        eprintln!("oem-daemon: 4Bh failed (attempt {poll_failures}): {err}");
+                    // A completion code is the ME answering; `0xC0` ("node
+                    // busy") is what it returns while the host is POSTing.
+                    // Only a missing or undecodable answer counts toward
+                    // re-checking the capability gate.
+                    let lost = matches!(err, MeError::Transport(_) | MeError::Protocol(_));
+                    if lost {
+                        poll_failures += 1;
+                        if poll_failures == 1 || poll_failures % LOG_EVERY == 0 {
+                            eprintln!("oem-daemon: 4Bh failed (attempt {poll_failures}): {err}");
+                        }
+                    } else {
+                        busy_failures += 1;
+                        if busy_failures == 1 || busy_failures % LOG_EVERY == 0 {
+                            eprintln!("oem-daemon: the ME is not serving 4Bh yet: {err}");
+                        }
                     }
                     self.publish_unavailable().await?;
-                    if poll_failures >= GATE_RECHECK_AFTER {
+                    if lost && poll_failures >= GATE_RECHECK_AFTER {
+                        eprintln!(
+                            "oem-daemon: {poll_failures} consecutive lost replies, \
+                             re-checking the ME capability gate"
+                        );
                         gated = false;
                         gate_failures = 0;
                         host_ready = false;
                         limits.clear();
-                        eprintln!(
-                            "oem-daemon: giving up the ME capability gate after \
-                             {poll_failures} failures, will re-check it"
-                        );
+                        poll_failures = 0;
                     }
                 }
             }
