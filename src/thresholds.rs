@@ -196,11 +196,14 @@ mod tests {
     }
 
     #[test]
-    fn a_nan_reading_is_treated_as_no_reading() {
-        // NaN can only arrive through a bug, but it must not be "above the
-        // limit" - every comparison with NaN is false, so the state is kept.
-        let clean = step(Alarms::default(), Some(f64::NAN));
-        assert!(!clean.any());
+    fn a_nan_reading_keeps_the_current_state() {
+        // Only `None` means "no trustworthy reading". NaN cannot arrive from
+        // the poller, and every comparison with it is false, so the state is
+        // kept rather than cleared - clearing here would hide a genuine
+        // assertion behind a NaN that nothing produces.
+        assert!(!step(Alarms::default(), Some(f64::NAN)).any());
+        let asserted = step(Alarms::default(), Some(94.0));
+        assert!(step(asserted, Some(f64::NAN)).any());
     }
 
     #[test]

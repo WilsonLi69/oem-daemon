@@ -126,11 +126,11 @@ The plan is installed by the layer at `/etc/oem-daemon/config.json`
   "chassisPath": "/xyz/openbmc_project/inventory/system/board/custom_board",
   "cpus": [
     { "index": 0, "name": "CPU0_Temp",
-      "thresholds": { "warningHigh": 88, "criticalHigh": 93, "hysteresis": 1 } }
+      "thresholds": { "warningHigh": 88, "criticalHigh": 93, "hysteresis": 2 } }
   ],
   "dimms": [
     { "cpu": 0, "channel": 3, "dimm": 0, "name": "DIMM_C3D0_Temp",
-      "thresholds": { "warningHigh": 80, "criticalHigh": 85, "hysteresis": 1 } }
+      "thresholds": { "warningHigh": 80, "criticalHigh": 85, "hysteresis": 2 } }
   ]
 }
 ```
