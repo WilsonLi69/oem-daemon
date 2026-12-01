@@ -1,0 +1,9 @@
+#!/bin/sh
+# Local CI for the crate. The image builds with rust 1.84, so check the MSRV
+# toolchain too when it is installed:
+#   rustup toolchain install 1.84 && ./run-ci
+set -e
+
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test

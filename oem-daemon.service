@@ -1,0 +1,13 @@
+[Unit]
+Description=OEM daemon (Intel ME Node Manager temperatures)
+Requires=dbus.socket ipmb.service
+After=dbus.socket ipmb.service
+
+[Service]
+# The declarative sensor plan is installed by the layer (ADR-0002).
+ExecStart=/usr/bin/oem-daemon --config /etc/oem-daemon/config.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
