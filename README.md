@@ -17,19 +17,18 @@ until the port ticket; this daemon never issues `D9h`/`D7h`/`D8h`.
 
 ## What it does
 
-Once a second, while the host is in S0/S1:
+Once a second it asks `4Bh` for the die-temperature margin of each configured
+CPU and the absolute temperature of each configured DIMM. While the host is off
+the ME answers `0xD5` instead and the sensors stay unavailable — that is also
+how the daemon notices the host powering on, so there is no separate
+power-state source.
 
-1. `4Bh` asks for the die-temperature margin of each configured CPU and the
-   absolute temperature of each configured DIMM.
-2. A CPU byte is **degrees below TCC activation**, not a temperature. The
+1. A CPU byte is **degrees below TCC activation**, not a temperature. The
    daemon reads `46h` (MSR `0x1A2`) once per host power-on to learn `Tjmax`
    and the TCC offset, and publishes `Tjmax - margin`.
-3. A DIMM byte is already an absolute temperature and is published as-is.
-
-The first `4Bh` of a power-on also proves the host is up: before that the ME
-answers `0xD5` ("not in S0/S1"), which is treated as "unavailable", not as a
-fault. `46h` is re-read on every power-on and forgotten when the host goes
-down, because `Tjmax` belongs to the part in the socket.
+2. A DIMM byte is already an absolute temperature and is published as-is.
+3. `46h` is re-read on every power-on and forgotten when the host goes down,
+   because `Tjmax` belongs to the part in the socket.
 
 Before any temperature is requested the daemon checks `DEh` and refuses to
 poll unless the PECI proxy reports **supported and enabled** (`0b11`). It
