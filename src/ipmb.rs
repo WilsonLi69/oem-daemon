@@ -32,6 +32,10 @@ trait Ipmb {
     /// Returns `(status, response netfn, response lun, response cmd,
     /// completion code, data)`. A non-zero `status` is a transport failure
     /// (timeout, absent ME); a non-zero completion code is the ME's answer.
+    ///
+    /// The method is literally `sendRequest`; zbus would otherwise rename the
+    /// Rust snake_case name to `SendRequest`.
+    #[zbus(name = "sendRequest")]
     fn send_request(
         &self,
         channel: u8,
