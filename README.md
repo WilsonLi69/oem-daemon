@@ -55,7 +55,6 @@ busctl get-property xyz.openbmc_project.OemDaemon \
 
 `Value` is NaN and `Available` is `false` whenever there is no trustworthy
 reading. Nothing is ever published as zero to stand in for "unknown":
-
 | Condition | ME signal | Presented as |
 | :--- | :--- | :--- |
 | host in S0/S1 | `cc=0x00` | reading |
@@ -65,6 +64,17 @@ reading. Nothing is ever published as zero to stand in for "unknown":
 | DIMM not readable | DIMM byte `0xFD` | NaN, `Available=false` |
 | ME absent, bridge timeout, D-Bus error | transport failure | NaN, `Available=false` |
 | `Tjmax` not read yet | — | NaN, `Available=false` |
+
+### A note on `org.freedesktop.DBus.Properties`
+
+Each sensor object replaces zbus' built-in `Properties` interface with a small
+one in `src/sensors.rs`. zbus rejects `GetAll("")` ("Invalid interface name"),
+while bmcweb renders a sensor by asking for exactly that, relying on the
+convention that an empty interface name returns every property on the object.
+sd-bus and sdbusplus implement the convention; zbus does not. Without the
+replacement the sensor is listed in the Redfish collection but every read of it
+returns `InternalError`. Introspection is unchanged, including the
+`PropertiesChanged` declaration.
 
 ## Configuration
 
